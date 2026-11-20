@@ -7,6 +7,9 @@
 #include "ModManagerLibrary.h"
 #include "ModPackagerSettingsProxy.h"
 
+class FExtender;
+struct FAssetData;
+
 DECLARE_LOG_CATEGORY_EXTERN(ModManagerPackager, Log, All);
 
 struct FModManagerCommand
@@ -34,9 +37,14 @@ public:
 	/** Generates the menu content for the plugin packager toolbar button */
 	TSharedRef<class SWidget> GeneratePackagerComboButtonContent();
 
+#if ENGINE_MAJOR_VERSION == 5
+	TSharedRef<FExtender> ExtendAssetMenu(const TArray<FAssetData>& Assets);
+	static bool IsGameOverrideMod(const IPlugin& Plugin);
+#endif
+
 private:
 	/** Gets all available game mod plugin packages  */
-	void FindAvailableGameMods(TArray<TSharedRef<class IPlugin>>& OutAvailableGameMods);
+	void FindAvailableGameMods(TArray<TSharedRef<class IPlugin>>& OutAvailableGameMods, bool bForOverrideCopy = false);
 
 	/** Gets all available game mod plugins and registers command info for them */
 	void GetAvailableModCommands(const TArray<TSharedRef<class IPlugin>>& AvailableMod);
@@ -84,6 +92,7 @@ private:
 	
 private:
 	TArray<TSharedPtr<class FUICommandInfo>> ModCommands;
+	bool bPackaging = false;
 	TArray<FString> DisabledModPlugins;
 	FString EncryptionString;
 	TArray<FCryptoEncryptionKey> SecondaryEncryptionKeys;

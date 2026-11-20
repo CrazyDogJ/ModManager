@@ -2,8 +2,19 @@
 
 
 #include "ModManagerPackager.h"
+#if defined(UE_IS_COOKED_EDITOR) && UE_IS_COOKED_EDITOR && __has_include("ModKitAssetPolicy.h")
+#define MODMANAGER_WITH_KIT 1
+#include "ModKitAssetPolicy.h"
+#include "Async/Async.h"
+#include "HAL/PlatformProcess.h"
+#else
+#define MODMANAGER_WITH_KIT 0
+#endif
 
 #include "DesktopPlatformModule.h"
+#include "Misc/Guid.h"
+#include "Misc/ScopeExit.h"
+#include "Misc/FileHelper.h"
 #include "FileHelpers.h"
 #include "Interfaces/IPluginManager.h"
 #include "IDesktopPlatform.h"
@@ -17,7 +28,6 @@
 #include "Interfaces/IProjectManager.h"
 #if ENGINE_MAJOR_VERSION == 4
 #include "ModManagerLibrary.h"
-#include "Misc/FileHelper.h"
 #endif
 #include "ModPackagerSettingsProxy.h"
 #include "Misc/LocalTimestampDirectoryVisitor.h"
@@ -113,35 +123,52 @@ bool FModManagerPackager::ShowModSettingsWindow(FModInfo& OutSettings, ETargetPl
 
 bool FModManagerPackager::IsAllContentSaved(TSharedRef<IPlugin> Plugin)
 {
-	bool bAllContentSaved = true;
-
 	TArray<UPackage*> UnsavedPackages;
 	FEditorFileUtils::GetDirtyContentPackages(UnsavedPackages);
 	FEditorFileUtils::GetDirtyWorldPackages(UnsavedPackages);
-
-	if (UnsavedPackages.Num() > 0)
-	{
-		FString PluginBaseDir = Plugin->GetBaseDir();
-
-		for (UPackage* Package : UnsavedPackages)
-		{
-			FString PackageFilename;
-			if (FPackageName::TryConvertLongPackageNameToFilename(Package->GetName(), PackageFilename))
-			{
-				if (PackageFilename.Find(PluginBaseDir) == 0)
-				{
-					bAllContentSaved = false;
-					break;
-				}
-			}
-		}
-	}
-
-	return bAllContentSaved;
+	const FString Root = Plugin->GetMountedAssetPath();
+	return !UnsavedPackages.ContainsByPredicate([&](const UPackage* Package) { return Package->GetName().StartsWith(Root); });
 }
 
 void FModManagerPackager::PackagePlugin(TSharedRef<class IPlugin> Plugin, const FString& OutputDirectory, const FModInfo& InModInfo, const ETargetPlatform& TargetPlatform)
 {
+#if MODMANAGER_WITH_KIT
+	if (UE::ModKit::IsEnabled())
+	{
+		if (TargetPlatform != ETargetPlatform::Win64 || UE::ModKit::ActiveMount() != Plugin->GetMountedAssetPath())
+		{
+			FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("KitInvalidTarget", "Choose Win64 and the mod selected at editor startup."));
+			return;
+		}
+		const FString Script = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("Build/ModKit/PackageMod.ps1"));
+		const FString TempDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir() / TEXT("ModKit/Requests"));
+		const FString Request = TempDir / (FGuid::NewGuid().ToString() + TEXT(".json"));
+		FString Json;
+		if (!IFileManager::Get().MakeDirectory(*TempDir, true) ||
+			!FJsonObjectConverter::UStructToJsonObjectString<FModInfo>(InModInfo, Json) ||
+			!FFileHelper::SaveStringToFile(Json, *Request, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+		{
+			FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("KitRequestFailed", "Could not create the packaging request."));
+			return;
+		}
+		const FString Args = FString::Printf(TEXT("-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%s\" -Mod \"%s\" -Output \"%s\" -Info \"%s\" -InfoName \"%s\""),
+			*Script, *Plugin->GetName(), *OutputDirectory, *Request, *UModManagerLibrary::GetModInfoFileName());
+		Async(EAsyncExecution::Thread, [Args, Request]()
+		{
+			int32 Code = -1;
+			FString StdOut, StdErr;
+			const bool bLaunched = FPlatformProcess::ExecProcess(TEXT("powershell.exe"), *Args, &Code, &StdOut, &StdErr);
+			IFileManager::Get().Delete(*Request);
+			AsyncTask(ENamedThreads::GameThread, [bOk = bLaunched && Code == 0, Output = MoveTemp(StdOut), Error = MoveTemp(StdErr)]()
+			{
+				UE_LOG(ModManagerPackager, Display, TEXT("%s\n%s"), *Output, *Error);
+				FMessageDialog::Open(EAppMsgType::Ok, bOk ? LOCTEXT("KitSuccess", "Mod packaged successfully.") :
+					LOCTEXT("KitFailed", "Mod packaging failed. See the Output Log for the cooker or container error."));
+			});
+		});
+		return;
+	}
+#endif
 #if PLATFORM_WINDOWS
 	FText PlatformName = LOCTEXT("PlatformName_Windows", "Win64");
 #elif PLATFORM_MAC
@@ -151,8 +178,6 @@ void FModManagerPackager::PackagePlugin(TSharedRef<class IPlugin> Plugin, const 
 #else
 	FText PlatformName = LOCTEXT("PlatformName_Desktop", "Desktop");
 #endif
-
-	IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
 
 	FString ReleaseVersion;
 	FString GameModuleName;
@@ -193,10 +218,7 @@ void FModManagerPackager::PackagePlugin(TSharedRef<class IPlugin> Plugin, const 
 	}
 
 	// set up some path names where things are going
-	FString StagePath = FString::Printf(TEXT("%s/Temp"), *OutputDirectory);
-
-	// clean a possibly left over staging area
-	PlatformFile.DeleteDirectoryRecursively(*StagePath);
+	const FString StagePath = OutputDirectory / (TEXT(".ModManager-") + FGuid::NewGuid().ToString());
 
 	const auto PluginName = Plugin->GetName();
 	
@@ -251,15 +273,27 @@ void FModManagerPackager::PackagePlugin(TSharedRef<class IPlugin> Plugin, const 
 	                                      *TargetPlatformString
 	);
 
+#if ENGINE_MAJOR_VERSION == 5
+	if (InModInfo.bOverrideGameContent)
+	{
+		// The native DLC remap expects every cooked package to belong to this plugin.
+		CommandLine += FString::Printf(TEXT(" -iostore -AdditionalCookerOptions=\"-DlcPluginOnly -EnablePlugins=%s\""), *PluginName);
+	}
+#endif
 	FText PackagingText = FText::Format(LOCTEXT("ModManagerEditor_PackagePluginTaskName", "Packaging {0}"), FText::FromString(Plugin->GetName()));
 
+	if (bPackaging)
+	{
+		FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("Busy", "Wait for the current mod package to finish."));
+		return;
+	}
+	bPackaging = true;
 	// Disable other plugins before create uat task.
 	DisableOtherModPlugins(Plugin);
 	
 	// Disable encryto when packaging mods
 	DisableEncryption();
 	
-	FString FriendlyName = Plugin->GetDescriptor().FriendlyName;
 	IUATHelperModule::Get().CreateUatTask(CommandLine, PlatformName, PackagingText,
 	    PackagingText, FModManagerEditorStyle::Get().GetBrush(TEXT("ModManagerEditor.PackageModAction")), 
 #if ENGINE_MAJOR_VERSION == 5
@@ -270,45 +304,43 @@ void FModManagerPackager::PackagePlugin(TSharedRef<class IPlugin> Plugin, const 
 	    [OutputDirectory, StagePath, Packager = AsShared(), PluginName, InModInfo]
 		(FString TaskResult, double TimeSec)
 	    {
-	        // find all paks and move to needed folder.
-	        IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
-	        const TArray<FString> FinalFiles = UModManagerLibrary::GetAllPaksInPath(StagePath, true);
-	    	
-	    	const FString Path = OutputDirectory + "/" + PluginName;
-	        if (!PlatformFile.DirectoryExists(*Path))
-	        {
-	        	PlatformFile.CreateDirectory(*Path);
-	        }
-	    	
-	        for (const auto ModPackageFile : FinalFiles)
-	        {
-	        	const auto FileName = FPaths::GetCleanFilename(ModPackageFile);
-	        	PlatformFile.CopyFile(*(Path + "/" + FileName), *ModPackageFile, EPlatformFileRead::None, 
-#if ENGINE_MAJOR_VERSION == 5
-	        		EPlatformFileWrite::AttemptDeleteAndCreate
-#else
-	        		EPlatformFileWrite::AllowRead
-#endif
-	        		);
-	        }
-	    	
-	    	// Save to json file.
-	    	FString OutputJsonString;
-	    	FJsonObjectConverter::UStructToJsonObjectString<FModInfo>(InModInfo, OutputJsonString);
-	    	
-	    	const auto ModInfoFileName = UModManagerLibrary::GetModInfoFileName();
-	    	const FString ModJsonFile = Path + "/" + ModInfoFileName;
-	    	FFileHelper::SaveStringToFile(OutputJsonString, *ModJsonFile);
-	    	
-	    	// Delete temp folders.
-	        PlatformFile.DeleteDirectoryRecursively(*StagePath);
-	    	// Enable other mod plugins after we finish uat task.
-	    	Packager->EnableLastModPlugins();
-	    	Packager->RestoreEncryptionSettings();
+			ON_SCOPE_EXIT
+			{
+				Packager->EnableLastModPlugins();
+				Packager->RestoreEncryptionSettings();
+				Packager->bPackaging = false;
+			};
+			if (TaskResult != TEXT("Completed")) return;
+
+			const TArray<FString> Files = UModManagerLibrary::GetAllPaksInPath(StagePath, true);
+			const FString Destination = OutputDirectory / PluginName;
+			auto& FileManager = IFileManager::Get();
+			if (Files.Num() == 0 || !FileManager.MakeDirectory(*Destination, true))
+			{
+				UE_LOG(ModManagerPackager, Error, TEXT("Could not publish mod from %s to %s."), *StagePath, *Destination);
+				return;
+			}
+			for (const FString& File : Files)
+			{
+				if (FileManager.Copy(*(Destination / FPaths::GetCleanFilename(File)), *File) != COPY_OK)
+				{
+					UE_LOG(ModManagerPackager, Error, TEXT("Could not publish %s. Archive retained at %s."), *File, *StagePath);
+					return;
+				}
+			}
+
+			FString Json;
+			if (!FJsonObjectConverter::UStructToJsonObjectString<FModInfo>(InModInfo, Json) ||
+				!FFileHelper::SaveStringToFile(Json, *(Destination / UModManagerLibrary::GetModInfoFileName())))
+			{
+				UE_LOG(ModManagerPackager, Error, TEXT("Could not publish mod metadata to %s."), *Destination);
+				return;
+			}
+			FileManager.DeleteDirectory(*StagePath, false, true);
 	    });
 }
 
-void FModManagerPackager::FindAvailableGameMods(TArray<TSharedRef<IPlugin>>& OutAvailableGameMods)
+void FModManagerPackager::FindAvailableGameMods(TArray<TSharedRef<IPlugin>>& OutAvailableGameMods, bool bForOverrideCopy)
 {
 	OutAvailableGameMods.Empty();
 
@@ -316,14 +348,19 @@ void FModManagerPackager::FindAvailableGameMods(TArray<TSharedRef<IPlugin>>& Out
 
 	for (TSharedRef<IPlugin> Plugin : IPluginManager::Get().GetDiscoveredPlugins())
 	{
-		// All game project plugins that are marked as mods are valid
-		if (Plugin->GetLoadedFrom() == EPluginLoadedFrom::Project && 
-			(Plugin->GetType() == EPluginType::Mod || 
-			Plugin->GetDescriptorFileName().Contains(TEXT("/GameFeatures/"))))
+#if MODMANAGER_WITH_KIT
+		if (UE::ModKit::IsEnabled() && Plugin->GetMountedAssetPath() != UE::ModKit::ActiveMount()) continue;
+#endif
+		if (Plugin->GetLoadedFrom() != EPluginLoadedFrom::Project) continue;
+		bool bAvailable = Plugin->GetType() == EPluginType::Mod || Plugin->GetDescriptorFileName().Contains(TEXT("/GameFeatures/"));
+#if ENGINE_MAJOR_VERSION == 5
+		if (!bAvailable && Plugin->CanContainContent() && Plugin->GetDescriptor().Modules.Num() == 0)
 		{
-			UE_LOG(LogModManagerEditor, Display, TEXT("Adding %s"), *Plugin->GetName());
-			OutAvailableGameMods.AddUnique(Plugin);
+			// An ordinary content plugin joins the packaging menu after its author opts in.
+			bAvailable = bForOverrideCopy || IsGameOverrideMod(*Plugin);
 		}
+#endif
+		if (bAvailable) OutAvailableGameMods.Add(Plugin);
 	}
 }
 
@@ -525,6 +562,9 @@ FModInfo FModManagerPackager::MakeModInfoFromPlugin(TSharedRef<IPlugin> Plugin)
 {
 	FModInfo ModInfo;
 	
+#if ENGINE_MAJOR_VERSION == 5
+	ModInfo.bOverrideGameContent = IsGameOverrideMod(*Plugin);
+#endif
 	ModInfo.ModName = Plugin->GetName();
 	ModInfo.Author = Plugin->GetDescriptor().CreatedBy;
 	ModInfo.Description = Plugin->GetDescriptor().Description;
@@ -536,15 +576,13 @@ FModInfo FModManagerPackager::MakeModInfoFromPlugin(TSharedRef<IPlugin> Plugin)
 		ModInfo.Dependencies.Add(Descriptor.Name);
 	}
 	
-	if (Plugin->GetType() == EPluginType::Mod)
+	FString PluginDirectory = FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir());
+	const FString ProjectDirectory = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()) / TEXT("");
+	if (FPaths::MakePathRelativeTo(PluginDirectory, *ProjectDirectory))
 	{
-		ModInfo.CustomRelativePath = TEXT("Mods/") + ModInfo.ModPluginName + TEXT("/");
+		ModInfo.CustomRelativePath = PluginDirectory / TEXT("");
 	}
-	else if (Plugin->GetDescriptorFileName().Contains(TEXT("/GameFeatures/")))
-	{
-		ModInfo.CustomRelativePath = TEXT("Plugins/GameFeatures/") + ModInfo.ModPluginName + TEXT("/");
-	}
-	
+
 	return ModInfo;
 }
 

@@ -72,6 +72,7 @@ TArray<FString> UModManagerLibrary::SearchModInfoFiles(FString SearchPath)
 	const auto ModInfoFileName = GetModInfoFileName();
 	IFileManager::Get().FindFilesRecursive(Files, *SearchPath, *ModInfoFileName,true, false, false);
 	
+	Files.Sort();
 	return Files;
 }
 
@@ -239,109 +240,138 @@ void UModManagerLibrary::TryActivateGameFeaturePlugin(const FString& PluginDescr
 #endif
 }
 
-void UModManagerLibrary::MountModPaks(FModInfo ModInfo)
+namespace
 {
-	FPakPlatformFile* PakPlatformFile = GetPakFileInterface();;
-	if (!PakPlatformFile)
-	{
-		UE_LOG(LogModManager, Error, TEXT("PakPlatformFile not found!"));
-		return;
-	}
-	
-	// 修复：模组描述可能自引用或形成依赖环，阻止递归挂载导致栈溢出。
-	static thread_local TSet<FString> Mounting;
-	if (Mounting.Contains(ModInfo.ModPluginName))
-	{
-		UE_LOG(LogModManager, Warning, TEXT("Cyclic mod dependency: %s"), *ModInfo.ModPluginName);
-		return;
-	}
-	Mounting.Add(ModInfo.ModPluginName);
-	ON_SCOPE_EXIT { Mounting.Remove(ModInfo.ModPluginName); };
-	// Mount mod dependencies first.
-	MountModDependencies(ModInfo);
-	
-	for (const FString& PakFilePath : ModInfo.ModPakFiles)
-	{
-		const int32 PakOrder = 999; // High order to override base pak.
-		const bool bLoadIndex = true;
+bool IsPlatformPak(const FString& Filename)
+{
+	return FPaths::GetExtension(Filename).Equals(TEXT("pak"), ESearchCase::IgnoreCase)
+		&& FPaths::GetCleanFilename(Filename).Contains(FString(TEXT("-")) + ANSI_TO_TCHAR(FPlatformProperties::IniPlatformName()));
+}
 
-		const FString CustomMountPoint = TEXT("/") + ModInfo.ModPluginName + TEXT("/");
-		const FString CustomRelativePath = ModInfo.CustomRelativePath;
-		
-		// Default is windows.
-		FString CurrentPlatform = "Windows";
-#if PLATFORM_WINDOWS
-		CurrentPlatform = "Windows";
-#elif PLATFORM_LINUX
-		CurrentPlatform = "Linux";
-#elif PLATFORM_MAC
-		CurrentPlatform = "Mac";
-#endif
+bool MountContainers(const FModInfo& Mod, FPakPlatformFile& PakFile)
+{
+	TArray<FString> Mounted, Added;
+	PakFile.GetMountedPakFilenames(Mounted);
+	bool bFoundPak = false;
+	for (const FString& File : Mod.ModPakFiles)
+	{
+		if (!IsPlatformPak(File)) continue;
+		bFoundPak = true;
+		if (Mounted.ContainsByPredicate([&](const FString& Path) { return FPaths::IsSamePath(Path, File); })) continue;
 
-		if (PakFilePath.Contains(*("-" + CurrentPlatform)))
+		// Mount the .pak once. FPakPlatformFile attaches the sibling IoStore container.
+		const bool bComplete = !Mod.bOverrideGameContent ||
+			(IFileManager::Get().FileExists(*FPaths::ChangeExtension(File, TEXT("utoc"))) &&
+			 IFileManager::Get().FileExists(*FPaths::ChangeExtension(File, TEXT("ucas"))));
+		const int32 Order = int32(FMath::Clamp<int64>(int64(999) + Mod.LoadOrder, 1, MAX_int32));
+		if (!bComplete || !PakFile.Mount(*File, Order, nullptr, true))
 		{
-			MountModPakMain(PakFilePath, PakOrder, bLoadIndex, CustomMountPoint, CustomRelativePath, ModInfo.ModPluginName);
+			UE_LOG(LogModManager, Error, TEXT("Could not mount mod container %s (priority %d)."), *File, Order);
+			for (const FString& Path : Added) PakFile.Unmount(*Path);
+			return false;
+		}
+		Added.Add(File);
+	}
+	if (!bFoundPak)
+	{
+		UE_LOG(LogModManager, Warning, TEXT("No %s .pak found for %s."), ANSI_TO_TCHAR(FPlatformProperties::IniPlatformName()), *Mod.ModPluginName);
+	}
+	return bFoundPak;
+}
+}
+
+void UModManagerLibrary::MountStartupOverrides()
+{
+	for (const FModInfo& Mod : SearchMods(GetModsSearchPath()))
+	{
+		if (!Mod.Enabled || !Mod.bOverrideGameContent) continue;
+		if (FPakPlatformFile* Pak = GetPakFileInterface())
+		{
+			if (MountContainers(Mod, *Pak))
+			{
+				const FString ContentDir = FPaths::ProjectDir() / Mod.CustomRelativePath / TEXT("Content/");
+				LoadShaderLibrary(Mod.ModPluginName, ContentDir);
+				UE_LOG(LogModManager, Display, TEXT("Mounted game overrides for %s before game initialization."), *Mod.ModPluginName);
+			}
 		}
 	}
 }
 
-void UModManagerLibrary::MountModPakMain(const FString& PakFilePath, const int& PakOrder, const bool& bLoadIndex, 
+void UModManagerLibrary::MountModPaks(FModInfo ModInfo)
+{
+	TryMountModPaks(ModInfo);
+}
+
+bool UModManagerLibrary::TryMountModPaks(const FModInfo& ModInfo)
+{
+	static thread_local TSet<FString> Mounting;
+	if (Mounting.Contains(ModInfo.ModPluginName))
+	{
+		UE_LOG(LogModManager, Warning, TEXT("Cyclic mod dependency: %s"), *ModInfo.ModPluginName);
+		return false;
+	}
+	Mounting.Add(ModInfo.ModPluginName);
+	ON_SCOPE_EXIT { Mounting.Remove(ModInfo.ModPluginName); };
+	MountModDependencies(ModInfo);
+
+	FPakPlatformFile* Pak = GetPakFileInterface();
+	if (!Pak || !MountContainers(ModInfo, *Pak)) return false;
+	RegisterModContent(TEXT("/") + ModInfo.ModPluginName + TEXT("/"), ModInfo.CustomRelativePath, ModInfo.ModPluginName);
+	return true;
+}
+
+void UModManagerLibrary::MountModPakMain(const FString& PakFilePath, const int& PakOrder, const bool& bLoadIndex,
 	const FString& CustomMountPoint, const FString& CustomRelativePath, const FString& PluginName)
 {
-	FPakPlatformFile* PakPlatformFile = GetPakFileInterface();
-	if (!PakPlatformFile)
+	FPakPlatformFile* Pak = GetPakFileInterface();
+	if (Pak && Pak->Mount(*PakFilePath, PakOrder, nullptr, bLoadIndex))
 	{
-		UE_LOG(LogModManager, Error, TEXT("PakPlatformFile not found!"));
-		return;
+		RegisterModContent(CustomMountPoint, CustomRelativePath, PluginName);
 	}
+}
 
-	if (PakPlatformFile->Mount(*PakFilePath, PakOrder, nullptr, bLoadIndex))
+void UModManagerLibrary::RegisterModContent(const FString& CustomMountPoint, const FString& CustomRelativePath, const FString& PluginName)
+{
+	// Set up mount point for plugin assets.
+	if (!CustomMountPoint.IsEmpty() && CustomMountPoint != "/Game/" && CustomMountPoint != "/Engine/")
 	{
-		// Set up mount point for plugin assets.
-		if (!CustomMountPoint.IsEmpty() && CustomMountPoint != "/Game/" && CustomMountPoint != "/Engine/")
-		{
-			FString ProjectDir = FString::Printf(TEXT("../../../%s/"), FApp::GetProjectName());
-			FString PhysicalMountPath = ProjectDir + CustomRelativePath;
-			FString PhysicalMountPathContent = PhysicalMountPath + TEXT("Content/");
-			FString PhysicalMountPathPluginDesc = PhysicalMountPath + PluginName + TEXT(".uplugin");
-			
-			// If we can load asset registry, that means this pak is a plugin type mod pak. Else that is a replacement mod pak
-			// Should be loaded first no matter what.
-			if (LoadAssetRegistry(PhysicalMountPath + TEXT("AssetRegistry.bin")))
-			{
-				UE_LOG(LogModManager, Log, TEXT("Asset registry %s is loaded. "), *(PhysicalMountPath + TEXT("AssetRegistry.bin")));
-				
-				// Load shader library.
-				if (LoadShaderLibrary(GetModName(CustomMountPoint), PhysicalMountPathContent))
-				{
-					UE_LOG(LogModManager, Log, TEXT("Shader library load success for mod pak : %s"), *PakFilePath);
-				}
-				else
-				{
-					UE_LOG(LogModManager, Warning, TEXT("Shader library load failed for mod pak : %s"), *PakFilePath);
-				}
-			}
-			
-			// Load plugin
-			if (TryAddAndMountPlugin(PluginName, PhysicalMountPathPluginDesc))
-			{
-				// Automatically mount point.
-				UE_LOG(LogModManager, Log, TEXT("Mod plugin : %s is mounted successfully"), *PluginName);
+		FString ProjectDir = FString::Printf(TEXT("../../../%s/"), FApp::GetProjectName());
+		FString PhysicalMountPath = ProjectDir + CustomRelativePath;
+		FString PhysicalMountPathContent = PhysicalMountPath + TEXT("Content/");
+		FString PhysicalMountPathPluginDesc = PhysicalMountPath + PluginName + TEXT(".uplugin");
 
-				// Try activate game feature;
-				TryActivateGameFeaturePlugin(PhysicalMountPathPluginDesc);
+		// If we can load asset registry, that means this pak is a plugin type mod pak. Else that is a replacement mod pak
+		// Should be loaded first no matter what.
+		if (LoadAssetRegistry(PhysicalMountPath + TEXT("AssetRegistry.bin")))
+		{
+			UE_LOG(LogModManager, Log, TEXT("Asset registry %s is loaded. "), *(PhysicalMountPath + TEXT("AssetRegistry.bin")));
+
+			// Load shader library.
+			if (LoadShaderLibrary(GetModName(CustomMountPoint), PhysicalMountPathContent))
+			{
+				UE_LOG(LogModManager, Log, TEXT("Shader library load success for mod pak : %s"), *PluginName);
 			}
 			else
 			{
-				// Manually mount point.
-				FPackageName::RegisterMountPoint(CustomMountPoint, PhysicalMountPathContent);
-				UE_LOG(LogModManager, Log, TEXT("Not a mod plugin, registering mount point: %s -> %s"), *CustomMountPoint, *PhysicalMountPathContent);
+				UE_LOG(LogModManager, Warning, TEXT("Shader library load failed for mod pak : %s"), *PluginName);
 			}
 		}
-	}
-	else
-	{
-		UE_LOG(LogModManager, Warning, TEXT("Failed to mount mod pak: %s"), *PakFilePath);
+
+		// Load plugin
+		if (TryAddAndMountPlugin(PluginName, PhysicalMountPathPluginDesc))
+		{
+			// Automatically mount point.
+			UE_LOG(LogModManager, Log, TEXT("Mod plugin : %s is mounted successfully"), *PluginName);
+
+			// Try activate game feature;
+			TryActivateGameFeaturePlugin(PhysicalMountPathPluginDesc);
+		}
+		else
+		{
+			// Manually mount point.
+			FPackageName::RegisterMountPoint(CustomMountPoint, PhysicalMountPathContent);
+			UE_LOG(LogModManager, Log, TEXT("Not a mod plugin, registering mount point: %s -> %s"), *CustomMountPoint, *PhysicalMountPathContent);
+		}
 	}
 }
 
@@ -368,7 +398,7 @@ void UModManagerLibrary::MountModDependencies(FModInfo ModInfo)
 				return ModInfo.ModPluginName == Dependency;
 			});
 
-			if (FoundMod)
+			if (FoundMod && FoundMod->Enabled)
 			{
 				MountModPaks(*FoundMod);
 			}
@@ -449,6 +479,7 @@ void UModManagerLibrary::UnmountModPaksMain(FModInfo ModInfo)
 	
 	for (const FString& PakFilePath : ModInfo.ModPakFiles)
 	{
+		if (!IsPlatformPak(PakFilePath)) continue;
 		if (PakPlatformFile->Unmount(*PakFilePath))
 		{
 			UE_LOG(LogModManager, Log, TEXT("Unmounted mod pak: %s"), *PakFilePath);

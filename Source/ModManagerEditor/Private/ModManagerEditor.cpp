@@ -1,6 +1,7 @@
 ﻿#include "ModManagerEditor.h"
 
 #include "LevelEditor.h"
+#include "ContentBrowserModule.h"
 #include "ModManagerCreator.h"
 #include "ModManagerEditorCommands.h"
 #include "ModManagerEditorStyle.h"
@@ -16,6 +17,12 @@ void FModManagerEditorModule::StartupModule()
 
 	ModCreator = MakeShared<FModManagerCreator>();
 	ModPackager = MakeShared<FModManagerPackager>();
+#if ENGINE_MAJOR_VERSION == 5
+	auto& ContentBrowser = FModuleManager::LoadModuleChecked<FContentBrowserModule>("ContentBrowser");
+	auto Extender = FContentBrowserMenuExtender_SelectedAssets::CreateSP(ModPackager.ToSharedRef(), &FModManagerPackager::ExtendAssetMenu);
+	AssetMenuHandle = Extender.GetHandle();
+	ContentBrowser.GetAllAssetViewContextMenuExtenders().Add(MoveTemp(Extender));
+#endif
 
 	FModManagerEditorStyle::Initialize();
 	FModManagerEditorStyle::ReloadTextures();
@@ -97,6 +104,10 @@ void FModManagerEditorModule::ShutdownModule()
 		{
 			for (const auto& Extender : ToolbarExtenders) Manager->RemoveExtender(Extender);
 		}
+	}
+	if (auto* Browser = FModuleManager::GetModulePtr<FContentBrowserModule>("ContentBrowser"))
+	{
+		Browser->GetAllAssetViewContextMenuExtenders().RemoveAll([this](const auto& Delegate) { return Delegate.GetHandle() == AssetMenuHandle; });
 	}
 	MenuExtenders.Reset();
 	ToolbarExtenders.Reset();

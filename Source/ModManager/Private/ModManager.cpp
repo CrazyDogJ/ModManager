@@ -1,6 +1,7 @@
 ﻿// Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "ModManager.h"
+#include "ModManagerLibrary.h"
 
 #if WITH_EDITOR
 #include "ISettingsModule.h"
@@ -14,6 +15,12 @@ DEFINE_LOG_CATEGORY(LogModManager)
 void FModManagerModule::StartupModule()
 {
 	RegisterSettings();
+#if !WITH_EDITOR
+	if (FPlatformProperties::RequiresCookedData())
+	{
+		UModManagerLibrary::MountStartupOverrides();
+	}
+#endif
 }
 
 void FModManagerModule::ShutdownModule()

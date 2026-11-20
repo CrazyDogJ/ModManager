@@ -32,9 +32,8 @@ bool UModManagerSubsystem::MountModPaks(const FString ModInfoPath)
 	if (UModManagerLibrary::LoadModInfoFromJson(ModInfoPath, OutModInfo))
 	{
 		// Mod info enabled bool for unexpected issue.
-		if (OutModInfo.Enabled)
+		if (OutModInfo.Enabled && UModManagerLibrary::TryMountModPaks(OutModInfo))
 		{
-			UModManagerLibrary::MountModPaks(OutModInfo);
 			MountedMods.Add(ModInfoPath, OutModInfo);
 			OnModMounted.Broadcast(ModInfoPath, OutModInfo);
 			return true;

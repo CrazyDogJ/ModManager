@@ -38,6 +38,10 @@ struct MODMANAGER_API FModInfo
  
 	UPROPERTY(BlueprintReadOnly, EditAnywhere, Category = "Mod Info")
 	int32 LoadOrder = 0;
+
+	/** IoStore DLC whose packages also resolve at the matching /Game paths. */
+	UPROPERTY(BlueprintReadOnly, VisibleAnywhere, Category = "Mod Info")
+	bool bOverrideGameContent = false;
  
 	UPROPERTY(BlueprintReadOnly, VisibleAnywhere, Category = "Mod Info")
 	bool Enabled = true;
@@ -119,9 +123,14 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Mod Manager")
 	static void MountModPaks(FModInfo ModInfo);
 
+	static bool TryMountModPaks(const FModInfo& ModInfo);
+	static void MountStartupOverrides();
+
 	static void MountModPakMain(const FString& PakFilePath, const int& PakOrder, const bool& bLoadIndex, 
 		const FString& CustomMountPoint, const FString& CustomRelativePath, const FString& PluginName);
 	
+	static void RegisterModContent(const FString& CustomMountPoint, const FString& CustomRelativePath, const FString& PluginName);
+
 	static void MountModDependencies(FModInfo ModInfo);
 	
 	static bool TryUnmountAndRemovePlugin(const FString& PluginName, const FString& PluginDescriptorPath);
