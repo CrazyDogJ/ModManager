@@ -6,14 +6,46 @@
 #include "ModManagerEditorCommands.h"
 #include "ModManagerEditorStyle.h"
 #include "ModManagerPackager.h"
+#include "Misc/CoreDelegates.h"
+#include "ModKitTools.h"
 
 #define LOCTEXT_NAMESPACE "FModManagerEditorModule"
 
 DEFINE_LOG_CATEGORY(LogModManagerEditor)
 
+static FSimpleMulticastDelegate& PostEngineInit()
+{
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 8
+    return FCoreDelegates::GetOnPostEngineInit();
+#else
+    return FCoreDelegates::OnPostEngineInit;
+#endif
+}
+
 void FModManagerEditorModule::StartupModule()
 {
-    // This code will execute after your module is loaded into memory; the exact timing is specified in the .uplugin file per-module
+#if ENGINE_MAJOR_VERSION == 5
+    ModKit::MountContentPaks();
+#endif
+    if (GIsRunning)
+    {
+        InitializeEditor();
+    }
+    else
+    {
+        PostInitHandle = PostEngineInit().AddRaw(this, &FModManagerEditorModule::InitializeEditor);
+    }
+}
+
+void FModManagerEditorModule::InitializeEditor()
+{
+#if ENGINE_MAJOR_VERSION == 5
+    ModKit::ScanMountedAssets();
+#endif
+    if (IsRunningCommandlet()) return;
+#if ENGINE_MAJOR_VERSION == 5 && PLATFORM_WINDOWS
+    ModKit::RegisterTools();
+#endif
 
 	ModCreator = MakeShared<FModManagerCreator>();
 	ModPackager = MakeShared<FModManagerPackager>();
@@ -91,6 +123,11 @@ void FModManagerEditorModule::StartupModule()
 
 void FModManagerEditorModule::ShutdownModule()
 {
+    PostEngineInit().Remove(PostInitHandle);
+#if ENGINE_MAJOR_VERSION == 5 && PLATFORM_WINDOWS
+    ModKit::ShutdownTools();
+#endif
+    if (!PluginCommands.IsValid()) return;
 	// This function may be called during shutdown to clean up your module.  For modules that support dynamic reloading,
 	// we call this function before unloading the module.
 	// 修复：先撤销含模块指针的菜单命令，再释放其对象。

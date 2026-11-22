@@ -29,6 +29,10 @@ public class ModManagerEditor : ModuleRules
                 // TODO : Main frame is need in 4.27
                 "MainFrame",
                 "DesktopPlatform",
+                "PakFile",
+                "AssetRegistry",
+                "Json",
+                "ToolMenus",
                 "AssetTools",
                 "ContentBrowser",
                 "JsonUtilities", 

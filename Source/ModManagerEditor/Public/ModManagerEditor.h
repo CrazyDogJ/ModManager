@@ -27,6 +27,8 @@ public:
     void AddModPackagerMenuExtension(FMenuBuilder& Builder);
 
 private:
+    void InitializeEditor();
+    FDelegateHandle PostInitHandle;
     FDelegateHandle AssetMenuHandle;
     // 修复：保存扩展句柄，模块卸载时从关卡编辑器解除回调。
     TArray<TSharedPtr<class FExtender>> MenuExtenders;

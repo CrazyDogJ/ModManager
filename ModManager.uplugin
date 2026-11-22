@@ -22,7 +22,7 @@
 		{
 			"Name": "ModManagerEditor",
 			"Type": "Editor",
-			"LoadingPhase": "Default"
+			"LoadingPhase": "PreDefault"
 		}
 	],
 	"Plugins": [
