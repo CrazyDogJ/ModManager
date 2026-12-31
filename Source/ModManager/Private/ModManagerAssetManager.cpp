@@ -5,6 +5,7 @@
 
 #include "GameFeatureData.h"
 #include "Interfaces/IPluginManager.h"
+#include "Misc/EngineVersionComparison.h"
 
 void UModManagerAssetManager::ScanPrimaryAssetTypesFromConfig()
 {
@@ -23,5 +24,11 @@ void UModManagerAssetManager::ScanPrimaryAssetTypesInPlugins()
 		Paths.Add("/" + Itr->GetName());
 	}
 	
-	ScanPathsForPrimaryAssets(FPrimaryAssetType("GameFeatureData"), Paths, UGameFeatureData::StaticClass(), false, false);
+	const FPrimaryAssetType Type(TEXT("GameFeatureData"));
+#if UE_VERSION_OLDER_THAN(5, 9, 0)
+	ScanPathsForPrimaryAssets(Type, Paths, UGameFeatureData::StaticClass(), false, false);
+#else
+	const FPrimaryAssetTypeInfo TypeInfo(Type, UGameFeatureData::StaticClass(), false, false);
+	ScanPathsForPrimaryAssets(Type, Paths, &TypeInfo);
+#endif
 }
